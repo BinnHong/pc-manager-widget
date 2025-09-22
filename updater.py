@@ -14,6 +14,7 @@ PC 관리 위젯 자동 업데이터 (개선판, exe/zip 자산 모두 지원)
 1) 실행 중 업데이터 자기보호 + 불필요 파일 스킵 (atomic_deploy에서 보호 목록 제외)
 2) 자산 선택 규칙 강화 (ZIP/EXE 중 프로젝트 키워드 우선 선택)
 3) 앱 재실행 시 환경변수 SKIP_UPDATER_ONCE=1 주입 → 무한 루프 방지
+4) ★ 업데이트 성공 시 version.json 기록(미포함 자산 대비), 업데이트 없을 때도 현재 버전 기록 동기화
 """
 import argparse
 import logging
@@ -25,6 +26,7 @@ from contextlib import suppress
 from pathlib import Path
 from logging.handlers import TimedRotatingFileHandler
 import sys
+import json
 import requests
 from packaging.version import Version, InvalidVersion
 from requests.adapters import HTTPAdapter, Retry
@@ -32,7 +34,7 @@ from requests.adapters import HTTPAdapter, Retry
 # ─────────────────────────────────────────────────────────────────────────────
 class Config:
     GITHUB_REPO = "BinnHong/pc-manager-widget"
-    CURRENT_VERSION = "v1.0"
+    CURRENT_VERSION = "v1.0.2"
     MAIN_APP_EXE = "PCManager.exe"
     ASSET_NAME = None
 
@@ -45,6 +47,7 @@ class Config:
     APP_DIR = base_dir()
     LOG_FILE = str(APP_DIR / "updater.log")
     LOCK_FILE = APP_DIR / ".updater.lock"
+    VERSION_FILE = APP_DIR / "version.json"
 
 # 보호/스킵 파일
 SKIP_NAMES = {
@@ -137,6 +140,17 @@ def pick_asset(assets: list[dict]) -> str | None:
     return None
 
 # ─────────────────────────────────────────────────────────────────────────────
+def write_version_file(tag: str | None):
+    """version.json에 {"version": "<tag>"} 기록. 실패는 치명적이지 않음."""
+    try:
+        if not tag:
+            tag = Config.CURRENT_VERSION
+        payload = {"version": str(tag)}
+        Config.VERSION_FILE.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        logging.info(f"version.json 기록 완료: {payload}")
+    except Exception as e:
+        logging.error(f"version.json 기록 실패: {e}")
+
 class Updater:
     def __init__(self, app_path: Path | None = None, silent: bool = False):
         self.session = make_session()
@@ -280,17 +294,26 @@ class Updater:
     def run(self):
         if not self._acquire_lock():
             return
+        latest_seen = None
         try:
             needs_update, latest, url = self.check_for_updates()
+            latest_seen = latest
             if needs_update and url:
                 logging.info(f"업데이트 진행: {latest}")
                 ok = self.perform_update(url)
                 if ok:
                     logging.info("업데이트 성공")
+                    # ★ 업데이트 성공 시 최신 태그로 version.json 기록
+                    write_version_file(latest)
                 else:
                     logging.error("업데이트 실패. 기존 버전으로 실행합니다.")
+                    # 실패 시에도 현재 버전 정보 기록(동기화)
+                    write_version_file(Config.CURRENT_VERSION)
             else:
                 logging.info("업데이트 불필요 또는 자산 없음")
+                # 최신 조회 성공 시 latest, 아니면 현재 버전으로 기록
+                write_version_file(latest or Config.CURRENT_VERSION)
+
             self.launch_app()
         finally:
             self._release_lock()

@@ -65,7 +65,6 @@ def try_run_updater_and_exit():
 
     try:
         logging.info("Updater Run")
-        # Spyder/IDE에서도 부모 콘솔과 분리
         creationflags = 0
         with suppress(Exception):
             creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
@@ -77,7 +76,6 @@ def try_run_updater_and_exit():
         logging.info("Updater spawned, exiting self")
 
         logging.shutdown()
-        # IDE가 SystemExit를 잡는 문제 회피
         if os.environ.get("SPYDER_KERNEL") or 'IPython' in sys.modules:
             os._exit(0)
         else:
@@ -86,13 +84,15 @@ def try_run_updater_and_exit():
         logging.error(f"업데이터 실행 실패: {e}")  # 실패 시 계속 앱 실행
 
 # ─────────────────────────────────────────────────────────────────────────────
-# (선택) 버전 문자열: updater.Config가 있으면 사용, 없으면 기본값
+# ★ 버전 문자열: version.json 단일 소스
 def _resolve_version() -> str:
     try:
-        from updater import Config as UpdConfig
-        v = getattr(UpdConfig, "CURRENT_VERSION", None)
-        if v:
-            return str(v)
+        vfile = get_app_dir() / "version.json"
+        if vfile.exists():
+            data = json.loads(vfile.read_text(encoding="utf-8"))
+            v = data.get("version")
+            if v:
+                return str(v)
     except Exception:
         pass
     return "v1.0"
@@ -395,7 +395,8 @@ class MainWindow(QWidget):
             sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
             root.addWidget(sep)
 
-            admin_lbl = QLabel("관리자 도구"); admin_lbl.setStyleSheet("font-weight:700;")
+            admin_lbl = QLabel("관리자 도구"); admin_lbl.setStyleSheet("관리자 도구")
+            admin_lbl.setStyleSheet("font-weight:700;")
             root.addWidget(admin_lbl)
 
             self.auto_btn = QPushButton(""); self.auto_btn.setMinimumHeight(36)
@@ -465,7 +466,13 @@ class MainWindow(QWidget):
 
     def toggle_autostart(self):
         base = get_app_dir()
-        cand = [base / "updater.exe", base / "pc_manager.exe"]
+        # ★ 자동 시작은 메인 앱 우선 (대/소문자 및 스네이크/파스칼 케이스 모두 지원), 마지막 후보로 updater
+        cand = [
+            base / "PCManager.exe",
+            base / "pc_manager.exe",
+            base / "pcmanager.exe",
+            base / "updater.exe",
+        ]
         target = None
         for c in cand:
             if c.exists():
@@ -473,7 +480,7 @@ class MainWindow(QWidget):
                 break
         if target is None:
             QMessageBox.warning(self, "자동 시작",
-                                "등록할 실행 파일을 찾지 못했습니다.\nupdater.exe 또는 pc_manager.exe를 같은 폴더에 두세요.")
+                                "등록할 실행 파일을 찾지 못했습니다.\nPCManager.exe / pc_manager.exe / pcmanager.exe / updater.exe 중 하나를 같은 폴더에 두세요.")
             return
         ok = autostart_unset(APP_NAME) if autostart_is_enabled(APP_NAME) else autostart_set(APP_NAME, target)
         if not ok:
@@ -502,6 +509,14 @@ def main():
     # 로거
     cfgmgr = ConfigManager()
     setup_root_logger(cfgmgr.get("app_log_file", "app.log"))
+
+    # ★ 자동시작 진입 여부 확인용 probe 로그
+    try:
+        probe = get_app_dir() / "autostart_probe.log"
+        with probe.open("a", encoding="utf-8") as f:
+            f.write(f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] pc_manager started (APP_VERSION={APP_VERSION})\n")
+    except Exception:
+        pass
 
     # 여기서 업데이터 시도 → 로깅이 파일에 남음
     try_run_updater_and_exit()
