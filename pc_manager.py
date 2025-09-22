@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
 # PyQt6 기반 PC 관리 위젯 (Windows)
 # 기능: 로그인(전체화면 모니터 한 장), 메인(우상단 스폰), '부원 작업물/다운로드' 버튼,
-#       Admin(admin/admin) 시 자동시작 토글 + 로그/CSV 폴더 열기 + 하단 버전 라벨
+#       Admin(admin/admin) 시 시작프로그램(Startup) 관리(바로가기 생성/삭제) + 로그/CSV 폴더 열기 + 하단 버전 라벨
 #       + 관리자 비밀번호 변경(평문 입력)
-import os, sys, csv, json, logging, subprocess, platform, winreg
+import os, sys, csv, json, logging, subprocess, platform, shlex
 from pathlib import Path
 from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
+from contextlib import suppress
 
 from PyQt6.QtCore import Qt, QRect
 from PyQt6.QtGui import QGuiApplication, QCursor, QIcon, QPixmap
@@ -14,7 +15,6 @@ from PyQt6.QtWidgets import (
     QApplication, QWidget, QDialog, QLabel, QLineEdit, QPushButton,
     QVBoxLayout, QHBoxLayout, QFrame, QMessageBox
 )
-from contextlib import suppress
 
 APP_NAME = "PCManager"
 TOP_RIGHT_MARGIN = 4  # 메인 창 우상단 여백(px)
@@ -65,6 +65,7 @@ def try_run_updater_and_exit():
 
     try:
         logging.info("Updater Run")
+        # Spyder/IDE에서도 부모 콘솔과 분리
         creationflags = 0
         with suppress(Exception):
             creationflags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
@@ -76,6 +77,7 @@ def try_run_updater_and_exit():
         logging.info("Updater spawned, exiting self")
 
         logging.shutdown()
+        # IDE가 SystemExit를 잡는 문제 회피
         if os.environ.get("SPYDER_KERNEL") or 'IPython' in sys.modules:
             os._exit(0)
         else:
@@ -110,40 +112,92 @@ def open_folder(path: str, parent: QWidget | None = None):
         if parent:
             QMessageBox.critical(parent, "오류", f"폴더를 열 수 없습니다:\n{p}\n\n{e}")
 
-def autostart_is_enabled(name: str) -> bool:
+# ─────────────────────────────────────────────────────────────────────────────
+# Startup 폴더(.lnk) 기반 자동시작 관리
+def get_startup_dir() -> Path:
+    """사용자 Startup 폴더 경로"""
+    appdata = os.environ.get("APPDATA", "")
+    return Path(appdata) / r"Microsoft\Windows\Start Menu\Programs\Startup"
+
+def startup_shortcut_path() -> Path:
+    """생성/삭제할 바로가기(.lnk) 경로"""
+    return get_startup_dir() / f"{APP_NAME}.lnk"
+
+def open_startup_folder(parent: QWidget | None = None):
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run",
-                            0, winreg.KEY_READ) as k:
-            winreg.QueryValueEx(k, name)
-            return True
-    except FileNotFoundError:
-        return False
-    except Exception:
+        os.startfile(str(get_startup_dir()))
+    except Exception as e:
+        logging.error(f"Startup 폴더 열기 실패: {e}")
+        if parent:
+            QMessageBox.critical(parent, "오류", f"Startup 폴더를 열 수 없습니다.\n{e}")
+
+def _find_main_exe() -> Path | None:
+    """바로가기 대상이 될 exe 후보 탐색(우선순위: PCManager → pc_manager → pcmanager → updater)"""
+    base = get_app_dir()
+    cand = [
+        base / "PCManager.exe",
+        base / "pc_manager.exe",
+        base / "pcmanager.exe",
+        base / "updater.exe",
+    ]
+    for c in cand:
+        if c.exists():
+            return c
+    return None
+
+def create_startup_shortcut(parent: QWidget | None = None) -> bool:
+    """PowerShell을 사용해 WScript.Shell로 .lnk 생성"""
+    target = _find_main_exe()
+    if not target:
+        QMessageBox.warning(parent, "시작프로그램",
+                            "대상 실행 파일을 찾지 못했습니다.\n(PCManager.exe / pc_manager.exe / pcmanager.exe / updater.exe)")
         return False
 
-def autostart_set(name: str, target_path: str) -> bool:
+    lnk = startup_shortcut_path()
+    startup = get_startup_dir()
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run",
-                            0, winreg.KEY_SET_VALUE) as k:
-            winreg.SetValueEx(k, name, 0, winreg.REG_SZ, f'"{target_path}"')
-        return True
+        startup.mkdir(parents=True, exist_ok=True)
     except Exception as e:
-        logging.error(f"자동 시작 등록 실패: {e}")
+        QMessageBox.critical(parent, "오류", f"Startup 폴더 생성 실패: {e}")
         return False
 
-def autostart_unset(name: str) -> bool:
+    # PowerShell 스크립트(한 줄): 바로가기 생성
+    # - TargetPath: 대상 exe
+    # - WorkingDirectory: exe 폴더
+    # - IconLocation: 대상 exe 아이콘
+    ps = f"""
+$Wsh = New-Object -ComObject WScript.Shell;
+$S = $Wsh.CreateShortcut('{str(lnk).replace("'", "''")}');
+$S.TargetPath = '{str(target).replace("'", "''")}';
+$S.WorkingDirectory = '{str(target.parent).replace("'", "''")}';
+$S.IconLocation = '{str(target).replace("'", "''")},0';
+$S.Save();
+"""
     try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
-                            r"Software\Microsoft\Windows\CurrentVersion\Run",
-                            0, winreg.KEY_SET_VALUE) as k:
-            with suppress(FileNotFoundError):
-                winreg.DeleteValue(k, name)
+        subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps],
+            check=True, capture_output=True, text=True
+        )
+        logging.info(f"Startup 바로가기 생성: {lnk}")
+        return True
+    except subprocess.CalledProcessError as e:
+        logging.error(f"바로가기 생성 실패: {e.stderr or e}")
+        QMessageBox.critical(parent, "오류", f"바로가기 생성 실패:\n{e.stderr or e}")
+        return False
+
+def delete_startup_shortcut() -> bool:
+    lnk = startup_shortcut_path()
+    try:
+        if lnk.exists():
+            lnk.unlink()
+            logging.info(f"Startup 바로가기 삭제: {lnk}")
         return True
     except Exception as e:
-        logging.error(f"자동 시작 해제 실패: {e}")
+        logging.error(f"바로가기 삭제 실패: {e}")
         return False
+
+def startup_shortcut_exists() -> bool:
+    return startup_shortcut_path().exists()
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 설정/로깅/CSV
@@ -169,9 +223,13 @@ class ConfigManager:
         return {"부원 작업물": str(members), "다운로드": str(downloads)}
 
     def _load_or_create(self):
+        # ★ 로그/CSV는 exe 폴더 하위 logs/에 절대경로로 기록
+        logs_dir = get_app_dir() / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+
         default_cfg = {
-            "log_file": "pc_log.csv",
-            "app_log_file": "app.log",
+            "log_file": str(logs_dir / "pc_log.csv"),
+            "app_log_file": str(logs_dir / "app.log"),
             "folder_paths": self._default_paths(),
             "ui": {"theme": "dark"},
             "admin": {"user": "admin", "password": "admin"}
@@ -179,6 +237,13 @@ class ConfigManager:
         if self.path.exists():
             try:
                 self.config = json.loads(self.path.read_text(encoding="utf-8"))
+                # 경로 보정: 상대경로가 들어있다면 절대경로로 수정
+                for k in ("log_file", "app_log_file"):
+                    p = Path(self.config.get(k, default_cfg[k]))
+                    if not p.is_absolute():
+                        p = logs_dir / p.name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    self.config[k] = str(p)
                 self.config["folder_paths"] = self._default_paths()  # 버튼 경로 동기화
                 logging.info(f"'{self.path.name}'에서 설정을 불러왔습니다.")
             except Exception:
@@ -204,6 +269,10 @@ class ConfigManager:
 class AppLogger:
     def __init__(self, file_path: str):
         self.path = Path(file_path)
+        # 부모 폴더 보장
+        with suppress(Exception):
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+
         if not self.path.exists():
             try:
                 with self.path.open('w', newline='', encoding='utf-8-sig') as f:
@@ -226,6 +295,11 @@ def setup_root_logger(log_file: str):
         root.removeHandler(h)
     root.setLevel(logging.INFO)
     fmt = logging.Formatter('%(asctime)s [%(levelname)s] - %(message)s')
+    # 부모 폴더 생성 보장
+    try:
+        Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
     fh = TimedRotatingFileHandler(log_file, when="midnight", backupCount=7, encoding="utf-8")
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(); sh.setFormatter(fmt)
@@ -395,20 +469,20 @@ class MainWindow(QWidget):
             sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
             root.addWidget(sep)
 
-            admin_lbl = QLabel("관리자 도구"); admin_lbl.setStyleSheet("관리자 도구")
-            admin_lbl.setStyleSheet("font-weight:700;")
+            admin_lbl = QLabel("관리자 도구"); admin_lbl.setStyleSheet("font-weight:700;")
             root.addWidget(admin_lbl)
 
-            self.auto_btn = QPushButton(""); self.auto_btn.setMinimumHeight(36)
-            self.auto_btn.clicked.connect(self.toggle_autostart)
-            root.addWidget(self.auto_btn); self.refresh_autostart_btn()
+            # ★ Startup(바로가기) 기반 자동시작 관리
+            self.startup_btn = QPushButton(""); self.startup_btn.setMinimumHeight(36)
+            self.startup_btn.clicked.connect(self.manage_startup_shortcut)
+            root.addWidget(self.startup_btn); self.refresh_startup_btn()
 
             open_log = QPushButton("앱 로그 폴더 열기"); open_log.setMinimumHeight(36)
-            open_log.clicked.connect(lambda: open_folder(str(Path(self.cfg.get("app_log_file","app.log")).resolve().parent), self))
+            open_log.clicked.connect(lambda: open_folder(str(Path(self.cfg.get("app_log_file")).resolve().parent), self))
             root.addWidget(open_log)
 
             open_csv = QPushButton("로그인 기록(CSV) 폴더 열기"); open_csv.setMinimumHeight(36)
-            open_csv.clicked.connect(lambda: open_folder(str(Path(self.cfg.get("log_file","pc_log.csv")).resolve().parent), self))
+            open_csv.clicked.connect(lambda: open_folder(str(Path(self.cfg.get("log_file")).resolve().parent), self))
             root.addWidget(open_csv)
 
             change_pw = QPushButton("관리자 비밀번호 변경"); change_pw.setMinimumHeight(36)
@@ -460,32 +534,38 @@ class MainWindow(QWidget):
         y = work.top() + TOP_RIGHT_MARGIN
         self.move(x, y)
 
-    # Admin
-    def refresh_autostart_btn(self):
-        self.auto_btn.setText(f"Windows 자동 시작: {'켜짐' if autostart_is_enabled(APP_NAME) else '꺼짐'}")
+    # Startup(.lnk) 관리
+    def refresh_startup_btn(self):
+        state = "켜짐" if startup_shortcut_exists() else "꺼짐"
+        self.startup_btn.setText(f"Windows 시작프로그램(바로가기): {state}")
 
-    def toggle_autostart(self):
-        base = get_app_dir()
-        # ★ 자동 시작은 메인 앱 우선 (대/소문자 및 스네이크/파스칼 케이스 모두 지원), 마지막 후보로 updater
-        cand = [
-            base / "PCManager.exe",
-            base / "pc_manager.exe",
-            base / "pcmanager.exe",
-            base / "updater.exe",
-        ]
-        target = None
-        for c in cand:
-            if c.exists():
-                target = str(c)
-                break
-        if target is None:
-            QMessageBox.warning(self, "자동 시작",
-                                "등록할 실행 파일을 찾지 못했습니다.\nPCManager.exe / pc_manager.exe / pcmanager.exe / updater.exe 중 하나를 같은 폴더에 두세요.")
-            return
-        ok = autostart_unset(APP_NAME) if autostart_is_enabled(APP_NAME) else autostart_set(APP_NAME, target)
-        if not ok:
-            QMessageBox.critical(self, "자동 시작", "자동 시작 설정 변경에 실패했습니다.")
-        self.refresh_autostart_btn()
+    def manage_startup_shortcut(self):
+        # 폴더 먼저 열어줌(시각적 피드백)
+        open_startup_folder(self)
+
+        if startup_shortcut_exists():
+            # 삭제 여부 확인
+            r = QMessageBox.question(
+                self, "시작프로그램",
+                "현재 시작프로그램에 등록되어 있습니다.\n바로가기를 삭제하여 자동시작을 해제할까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if r == QMessageBox.StandardButton.Yes:
+                if not delete_startup_shortcut():
+                    QMessageBox.critical(self, "오류", "바로가기 삭제에 실패했습니다.")
+        else:
+            # 생성 여부 확인
+            r = QMessageBox.question(
+                self, "시작프로그램",
+                "현재 시작프로그램에 등록되어 있지 않습니다.\n바로가기를 생성하여 자동시작을 켤까요?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
+            )
+            if r == QMessageBox.StandardButton.Yes:
+                if not create_startup_shortcut(self):
+                    QMessageBox.critical(self, "오류", "바로가기 생성에 실패했습니다.")
+
+        # 사용자가 직접 폴더에서 조작했을 수도 있으니, 버튼 상태 갱신
+        self.refresh_startup_btn()
 
     def change_password(self):
         dlg = ChangePasswordDialog(self.cfgmgr, self)
@@ -508,9 +588,9 @@ class MainWindow(QWidget):
 def main():
     # 로거
     cfgmgr = ConfigManager()
-    setup_root_logger(cfgmgr.get("app_log_file", "app.log"))
+    setup_root_logger(cfgmgr.get("app_log_file"))
 
-    # ★ 자동시작 진입 여부 확인용 probe 로그
+    # (선택) 부팅 자동시작 진입 여부 확인용 probe 로그
     try:
         probe = get_app_dir() / "autostart_probe.log"
         with probe.open("a", encoding="utf-8") as f:
